@@ -2,7 +2,7 @@
 #
 # Read-only EDB Postgres Advanced Server post-build validation.
 #
-# Runs 10 checks, writes results.tsv, results.csv, dbportal_inventory.txt and an
+# Runs 10 checks, writes results.tsv, results.csv and an
 # HTML report (with raw command evidence embedded) to OUTDIR, then emails the
 # results as a CSV attachment via the local sendmail relay. Scratch files are
 # deleted on exit.
@@ -11,12 +11,10 @@
 #   PGPORT, PG_SERVICE, EFM_SERVICE, EFM_BIN, EFM_CLUSTER,
 #   OUTDIR, EMAIL_TO, EMAIL_FROM, SEND_EMAIL (yes|no)
 #
-# SSL/TLS check (check 6) connects over TCP with sslmode=require, because a
-# local Unix-socket connection is never encrypted and always reports ssl=f.
-#   SSL_CHECK_USER   database role for the SSL test (default: current OS user)
-#   SSL_CHECK_HOST   host for the SSL test           (default: localhost)
-#   SSL_CHECK_DB     database for the SSL test       (default: edb)
-# Supply that role's password through PGPASSWORD or ~/.pgpass (never prompted).
+# SSL/TLS check (check 6) tests the local connection as the current OS user
+# (enterprisedb). That is a Unix-socket connection, which never uses SSL
+# (ssl=f), so it is reported as REVIEW with an explanation and a recommendation
+# to test over TCP with a regular, non-enterprisedb account.
 
 set -uo pipefail
 export LC_ALL=C
@@ -32,9 +30,6 @@ EFM_CLUSTER=${EFM_CLUSTER:-efm}
 EMAIL_TO=${EMAIL_TO:-dbarequest@firstcicizenbank.com}
 EMAIL_FROM=${EMAIL_FROM:-}
 SEND_EMAIL=${SEND_EMAIL:-yes}
-SSL_CHECK_USER=${SSL_CHECK_USER:-}
-SSL_CHECK_HOST=${SSL_CHECK_HOST:-localhost}
-SSL_CHECK_DB=${SSL_CHECK_DB:-edb}
 
 # Set by check 8 (Production/DR): plain-English meaning of pg_is_in_recovery().
 RECOVERY_NOTE=''
@@ -75,7 +70,6 @@ chmod 700 "$OUTDIR"
 
 # Kept in OUTDIR:
 REPORT="$OUTDIR/results.tsv"                    # one line per check
-INVENTORY="$OUTDIR/dbportal_inventory.txt"      # for manual DBPortal comparison
 CSV_REPORT="$OUTDIR/results.csv"                # emailed as an attachment
 HTML_REPORT="$OUTDIR/postbuild_report.html"     # summary + embedded evidence (stays on server)
 
@@ -108,16 +102,6 @@ section() {
 # Run a SQL statement quietly (tuples only); errors go to details.txt.
 query() {
   psql -X -qAt -w -p "$PORT" -d edb -v ON_ERROR_STOP=1 -c "$1" 2>>"$DETAILS"
-}
-
-# psql over TCP with sslmode=require as the SSL-check account. A Unix-socket
-# connection is never encrypted (pg_stat_ssl.ssl is always f), so the SSL test
-# must use TCP. The password comes from PGPASSWORD or ~/.pgpass (-w: no prompt).
-ssl_psql() {
-  local -a conn_env=(PGHOST="$SSL_CHECK_HOST" PGSSLMODE=require PGCONNECT_TIMEOUT=10)
-  [[ -z "$SSL_CHECK_USER" ]] || conn_env+=(PGUSER="$SSL_CHECK_USER")
-  env "${conn_env[@]}" psql -X -w -P pager=off -p "$PORT" -d "$SSL_CHECK_DB" \
-    -v ON_ERROR_STOP=1 "$@"
 }
 
 # --- Evidence helpers (print to screen and append to evidence.txt) -----------
@@ -185,7 +169,7 @@ print_banner() {
  Version     : ${VERSION:-unavailable}
  Data dir    : ${DATA:-unavailable}
  HBA file    : ${HBA:-unavailable}
- SSL test    : TCP, sslmode=require, host=$SSL_CHECK_HOST, account=${SSL_CHECK_USER:-$run_user}
+ SSL test    : local connection as $run_user (Unix socket; cannot confirm SSL)
  Output dir  : $OUTDIR
 
  Checks performed
@@ -194,11 +178,11 @@ print_banner() {
    3   Commvault backups     Agent process present; backups confirmed manually
    4   Splunk forwarder      splunkd process is running
    5   SolarWinds DPA        Registration and metrics confirmed manually
-   6   SSL/TLS               ssl=on and a TCP connection is encrypted
+   6   SSL/TLS               ssl=on; encryption needs a TCP test (socket shows f)
    7   Guardium              Agent process present (Production/DR only)
    8   EFM and replication   EFM service, cluster status, pg_is_in_recovery()
                              (Production/DR only)
-   9   DBPortal inventory    Host, instance, databases exported for comparison
+   9   DBPortal registration External verification required
    10  Account profiles      Role inventory available for baseline comparison
  Checks 7 and 8 $scope_note.
 
@@ -298,13 +282,14 @@ check_solarwinds_dpa() {
 }
 
 # 6. SSL/TLS
-# Tested over TCP with sslmode=require as SSL_CHECK_USER (default: current OS
-# user). A local Unix-socket connection is never encrypted and always shows f.
+# Tests the local connection as the current OS user (enterprisedb). That is a
+# Unix-socket connection, which never uses SSL, so it reports ssl=f and cannot
+# confirm encryption.
 check_ssl_tls() {
   section 'SSL/TLS'
 
-  local ssl_setting tls_info account
-  account=${SSL_CHECK_USER:-$(id -un)}
+  local ssl_setting tls_info run_user
+  run_user=$(id -un)
   ssl_setting=$(query 'SHOW ssl;' || true)
 
   if [[ "$ssl_setting" != on ]]; then
@@ -312,14 +297,14 @@ check_ssl_tls() {
     return
   fi
 
-  tls_info=$(ssl_psql -At \
+  tls_info=$(psql -X -w -p "$PORT" -d edb -v ON_ERROR_STOP=1 -At \
     -c 'SELECT ssl,version,cipher FROM pg_stat_ssl WHERE pid=pg_backend_pid();' \
     2>>"$DETAILS" || true)
 
   if [[ "$tls_info" == t\|* ]]; then
-    record 6 PASS "SSL on; TCP connection to $SSL_CHECK_HOST as $account is encrypted: $tls_info"
+    record 6 PASS "SSL on; current connection: $tls_info"
   else
-    record 6 REVIEW "SSL on, but the TCP test connection to $SSL_CHECK_HOST as $account did not confirm encryption; set SSL_CHECK_USER to an account allowed over TCP (password via PGPASSWORD or ~/.pgpass) and verify pg_hba.conf"
+    record 6 REVIEW "SSL is enabled (ssl=on), but encryption cannot be confirmed here: the local connection as $run_user is a Unix socket, which never uses SSL, so ssl=f is expected. Recommend testing over TCP with sslmode=require using a regular non-$run_user database account"
   fi
 }
 
@@ -375,19 +360,10 @@ check_efm_replication() {
   fi
 }
 
-# 9. DBPortal inventory (export only; verification is manual)
-check_dbportal_inventory() {
-  section 'DBPortal inventory'
-
-  {
-    printf 'host=%s\nport=%s\ninstance=enterprisedb\n' "$HOST" "$PORT"
-    query "SELECT current_setting('server_version');" | sed 's/^/version=/'
-    query 'SELECT datname FROM pg_database WHERE datallowconn ORDER BY datname;' \
-      | sed 's/^/database=/'
-  } > "$INVENTORY"
-  chmod 600 "$INVENTORY"
-
-  record 9 MANUAL 'Inventory exported; verify host, instance, databases, and application in DBPortal (no writes)'
+# 9. DBPortal registration (cannot be proven from this server)
+check_dbportal_registration() {
+  section 'DBPortal registration'
+  record 9 MANUAL 'External verification is required'
 }
 
 # 10. Account profiles
@@ -410,7 +386,7 @@ run_checks() {
   check_ssl_tls
   check_guardium
   check_efm_replication
-  check_dbportal_inventory
+  check_dbportal_registration
   check_account_profiles
 }
 
@@ -440,10 +416,9 @@ collect_evidence() {
   evidence_sql 'SHOW ssl;'
   evidence_sql 'SHOW ssl_cert_file;'
   evidence_sql 'SHOW ssl_key_file;'
-  printf '\nSSL test connection: TCP, sslmode=require, host=%s, account=%s\n' \
-    "$SSL_CHECK_HOST" "${SSL_CHECK_USER:-$(id -un)}" | tee -a "$EVIDENCE"
-  evidence_run ssl_psql -c 'SELECT ssl,version,cipher FROM pg_stat_ssl WHERE pid=pg_backend_pid();'
-  printf 'Meaning: ssl=t means this TCP connection is encrypted; a Unix-socket connection always shows f.\n' | tee -a "$EVIDENCE"
+  evidence_sql 'SELECT ssl,version,cipher FROM pg_stat_ssl WHERE pid=pg_backend_pid();'
+  printf 'Meaning: this is the local connection as %s, a Unix socket unless PGHOST is set. A Unix-socket connection never uses SSL, so ssl=f is expected and encryption cannot be confirmed here. Recommend testing over TCP with sslmode=require using a regular non-%s database account.\n' \
+    "$(id -un)" "$(id -un)" | tee -a "$EVIDENCE"
 
   if is_prod_dr; then
     evidence_section '7. GUARDIUM (PRODUCTION/DR)'
@@ -462,8 +437,8 @@ collect_evidence() {
     printf 'N/A - EFM is not required in %s\n' "$ENVIRONMENT" | tee -a "$EVIDENCE"
   fi
 
-  evidence_section '9. DBPORTAL INVENTORY — EXTERNAL CONFIRMATION REQUIRED'
-  evidence_run cat "$INVENTORY"
+  evidence_section '9. DBPORTAL REGISTRATION — EXTERNAL VERIFICATION REQUIRED'
+  printf 'External verification is required.\n' | tee -a "$EVIDENCE"
 
   evidence_section '10. ACCOUNT PROFILE STATUS'
   evidence_run psql -X -w -P pager=off -p "$PORT" -d edb -c '\du'
