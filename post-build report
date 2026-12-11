@@ -1,3 +1,4 @@
+
 #!/usr/bin/env bash
 #
 # Read-only EDB Postgres Advanced Server post-build validation.
@@ -11,14 +12,16 @@
 #   PGPORT, PG_SERVICE, EFM_SERVICE, EFM_BIN, EFM_CLUSTER,
 #   OUTDIR, EMAIL_TO, EMAIL_FROM, SEND_EMAIL (yes|no)
 #
-# SSL/TLS check (check 6) tests the local connection as the current OS user
-# (enterprisedb). That is a Unix-socket connection, which never uses SSL
-# (ssl=f), so it is reported as REVIEW with an explanation and a recommendation
-# to test over TCP with a regular, non-enterprisedb account.
-
+# SSL/TLS check (check 6) connects over TCP with sslmode=require as backup_user
+# and asks for that account's password in the terminal at the start of the run
+# (SSL_USER / SSL_HOST override the account and host). A local Unix-socket
+# connection never uses SSL, so it cannot be used to confirm encryption. With
+# no terminal available (for example an unattended Ansible run) the check is
+# reported as REVIEW and not tested.
+ 
 set -uo pipefail
 export LC_ALL=C
-
+ 
 # =============================================================================
 # Configuration
 # =============================================================================
@@ -30,15 +33,19 @@ EFM_CLUSTER=${EFM_CLUSTER:-efm}
 EMAIL_TO=${EMAIL_TO:-dbarequest@firstcicizenbank.com}
 EMAIL_FROM=${EMAIL_FROM:-}
 SEND_EMAIL=${SEND_EMAIL:-yes}
-
+SSL_USER=${SSL_USER:-backup_user}
+SSL_HOST=${SSL_HOST:-localhost}
+SSL_PW=''
+SSL_TEST_READY=no
+ 
 # Set by check 8 (Production/DR): plain-English meaning of pg_is_in_recovery().
 RECOVERY_NOTE=''
-
+ 
 # Current date/time; stamps every result and every piece of evidence.
 now() { date '+%Y-%m-%d %H:%M:%S %Z'; }
 RUN_STARTED=$(now)
 RUN_FINISHED=''
-
+ 
 # =============================================================================
 # Environment detection
 # =============================================================================
@@ -47,7 +54,7 @@ RUN_FINISHED=''
 # skipped.
 HOST=$(hostname -f 2>/dev/null || hostname)
 SHORT_HOST=${HOST%%.*}
-
+ 
 case "${SHORT_HOST:0:1}" in
   [pP]) ENVIRONMENT=PRODUCTION_DR ;;
   [dD]) ENVIRONMENT=DEVELOPMENT ;;
@@ -58,78 +65,100 @@ case "${SHORT_HOST:0:1}" in
     exit 2
     ;;
 esac
-
+ 
 is_prod_dr() { [[ "$ENVIRONMENT" == PRODUCTION_DR ]]; }
-
+ 
 # =============================================================================
 # Output files
 # =============================================================================
 OUTDIR=${OUTDIR:-"$PWD/postbuild-$(date +%Y%m%d-%H%M%S)"}
 mkdir -p "$OUTDIR" || exit 1
 chmod 700 "$OUTDIR"
-
+ 
 # Kept in OUTDIR:
 REPORT="$OUTDIR/results.tsv"                    # one line per check
 CSV_REPORT="$OUTDIR/results.csv"                # emailed as an attachment
 HTML_REPORT="$OUTDIR/postbuild_report.html"     # summary + embedded evidence (stays on server)
-
+ 
 # Scratch files live in a private temp dir that is deleted on exit, so
 # details.txt and evidence.txt never remain in OUTDIR.
 WORKDIR=$(mktemp -d) || exit 1
 trap 'rm -rf "$WORKDIR"' EXIT
 DETAILS="$WORKDIR/details.txt"                  # supporting detail / stderr
 EVIDENCE="$WORKDIR/evidence.txt"                # full command output
-
+ 
 printf 'Check\tStatus\tDetails\tTimestamp\n' > "$REPORT"
 : > "$DETAILS"
 : > "$EVIDENCE"
 chmod 600 "$REPORT" "$DETAILS" "$EVIDENCE"
-
+ 
 # =============================================================================
 # Helpers
 # =============================================================================
-
+ 
 # record <check#> <PASS|FAIL|REVIEW|MANUAL|N/A> <details>
 record() {
   printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(now)" | tee -a "$REPORT"
 }
-
+ 
 # Start a new titled block in details.txt.
 section() {
   printf '\n### %s ###\n' "$1" >> "$DETAILS"
 }
-
+ 
 # Run a SQL statement quietly (tuples only); errors go to details.txt.
 query() {
   psql -X -qAt -w -p "$PORT" -d edb -v ON_ERROR_STOP=1 -c "$1" 2>>"$DETAILS"
 }
-
+ 
+# Ask once, in the terminal, for the SSL test account's password. It is held in
+# memory only (never written to a file or echoed) and cleared after the evidence
+# is collected. Without a terminal the SSL test is skipped.
+prompt_ssl_password() {
+  if { : </dev/tty; } 2>/dev/null; then
+    printf '\nEnter password for %s (SSL test, check 6): ' "$SSL_USER" >/dev/tty
+    IFS= read -r -s SSL_PW </dev/tty
+    printf '\n\n' >/dev/tty
+    SSL_TEST_READY=yes
+  else
+    printf 'No terminal available to prompt for the %s password; SSL test (check 6) will not run.\n' "$SSL_USER" >&2
+  fi
+}
+ 
+# psql over TCP with sslmode=require as the SSL test account. The password is
+# passed through the environment of this one command only (-w: never prompt).
+ssl_psql() {
+  PGPASSWORD="$SSL_PW" PGHOST="$SSL_HOST" PGUSER="$SSL_USER" \
+    PGSSLMODE=require PGCONNECT_TIMEOUT=10 \
+    psql -X -w -P pager=off -p "$PORT" -d edb -v ON_ERROR_STOP=1 "$@"
+}
+ 
 # --- Evidence helpers (print to screen and append to evidence.txt) -----------
-
+ 
 evidence_section() {
   printf '\n========== %s ==========\n' "$1" | tee -a "$EVIDENCE"
   printf 'Captured: %s\n' "$(now)" | tee -a "$EVIDENCE"
 }
-
+ 
 # Run a command, echoing it (shell-quoted) and its output; flag non-zero exits.
 evidence_run() {
   printf '\n$' | tee -a "$EVIDENCE"
   printf ' %q' "$@" | tee -a "$EVIDENCE"
   printf '\n' | tee -a "$EVIDENCE"
   printf '# captured: %s\n' "$(now)" | tee -a "$EVIDENCE"
-
+ 
   "$@" 2>&1 | tee -a "$EVIDENCE"
   local rc=${PIPESTATUS[0]}
   if (( rc != 0 )); then
     printf '[Command failed, exit code %s]\n' "$rc" | tee -a "$EVIDENCE"
   fi
 }
-
+ 
 # Run a SQL statement with formatted (non-tuples-only) output.
 evidence_sql() {
   printf '\nSQL: %s\n' "$1" | tee -a "$EVIDENCE"
   printf '# captured: %s\n' "$(now)" | tee -a "$EVIDENCE"
-
+ 
   psql -X -w -P pager=off -p "$PORT" -d edb -v ON_ERROR_STOP=1 -c "$1" 2>&1 \
     | tee -a "$EVIDENCE"
   local rc=${PIPESTATUS[0]}
@@ -137,7 +166,7 @@ evidence_sql() {
     printf '[SQL query failed, exit code %s]\n' "$rc" | tee -a "$EVIDENCE"
   fi
 }
-
+ 
 # Plain-English meaning of pg_is_in_recovery() (t/f), used by check 8.
 describe_recovery_state() {
   case "$1" in
@@ -146,14 +175,14 @@ describe_recovery_state() {
     *) echo 'pg_is_in_recovery() could not be read' ;;
   esac
 }
-
+ 
 # Descriptive header shown at the top of the script output and of the evidence.
 print_banner() {
   local run_user scope_note
   run_user=$(id -un 2>/dev/null || echo unknown)
   scope_note='apply to this environment'
   is_prod_dr || scope_note="are not applicable in $ENVIRONMENT (reported as N/A)"
-
+ 
   cat <<BANNER | tee -a "$EVIDENCE"
 ================================================================================
  EDB Postgres Advanced Server - Post-Build Validation (read-only)
@@ -169,37 +198,37 @@ print_banner() {
  Version     : ${VERSION:-unavailable}
  Data dir    : ${DATA:-unavailable}
  HBA file    : ${HBA:-unavailable}
- SSL test    : local connection as $run_user (Unix socket; cannot confirm SSL)
+ SSL test    : TCP, sslmode=require, host=$SSL_HOST, account=$SSL_USER (password prompted)
  Output dir  : $OUTDIR
-
+ 
  Checks performed
    1   Security hardening    pg_hba.conf rules, CIDRs and auth methods (review)
    2   Service and access    systemd service is active and SQL login works
    3   Commvault backups     Agent process present; backups confirmed manually
    4   Splunk forwarder      splunkd process is running
    5   SolarWinds DPA        Registration and metrics confirmed manually
-   6   SSL/TLS               ssl=on; encryption needs a TCP test (socket shows f)
+   6   SSL/TLS               ssl=on; encryption confirmed over TCP as $SSL_USER
    7   Guardium              Agent process present (Production/DR only)
    8   EFM and replication   EFM service, cluster status, pg_is_in_recovery()
                              (Production/DR only)
    9   DBPortal registration External verification required
    10  Account profiles      Role inventory available for baseline comparison
  Checks 7 and 8 $scope_note.
-
+ 
  Status legend
    PASS    Verified automatically
    FAIL    Check failed; needs attention
    REVIEW  Evidence collected; a person must review it
    MANUAL  Cannot be verified from this server; confirm in the external system
    N/A     Not applicable in this environment
-
+ 
  pg_is_in_recovery() legend (check 8)
    t       Node is in recovery: a standby/replica (expected on DR)
    f       Node is not in recovery: the primary (expected on PRD)
 ================================================================================
 BANNER
 }
-
+ 
 # =============================================================================
 # Pre-flight
 # =============================================================================
@@ -207,21 +236,22 @@ if ! command -v psql >/dev/null 2>&1; then
   echo 'psql not found in PATH' >&2
   exit 2
 fi
-
+ 
 DATA=$(query 'SHOW data_directory;' || true)
 HBA=$(query 'SHOW hba_file;' || true)
 VERSION=$(query 'SHOW server_version;' || true)
-
+ 
 print_banner
-
+prompt_ssl_password
+ 
 section 'Host and PostgreSQL'
 printf 'Host: %s\nPort: %s\nData: %s\nHBA: %s\n' \
   "$HOST" "$PORT" "$DATA" "$HBA" >> "$DETAILS"
-
+ 
 # =============================================================================
 # Checks 1-10
 # =============================================================================
-
+ 
 # 1. Security hardening (pg_hba.conf)
 check_security_hardening() {
   if [[ -n "$HBA" && -r "$HBA" ]]; then
@@ -236,37 +266,37 @@ check_security_hardening() {
     record 1 FAIL 'Cannot read active pg_hba.conf'
   fi
 }
-
+ 
 # 2. PostgreSQL service and database access
 check_service_and_access() {
   section 'Service and access'
-
+ 
   local svc_status sql_status
   if systemctl is-active --quiet "$SERVICE"; then svc_status=PASS; else svc_status=FAIL; fi
   if query 'SELECT 1;' | grep -qx 1;          then sql_status=PASS; else sql_status=FAIL; fi
-
+ 
   if [[ "$svc_status" == PASS && "$sql_status" == PASS ]]; then
     record 2 PASS 'Service active and SQL connection successful'
   else
     record 2 FAIL "Service=$svc_status SQL=$sql_status (check peer auth and PGUSER)"
   fi
 }
-
+ 
 # 3. Commvault backups (cannot be proven locally)
 check_commvault() {
   section 'Commvault'
-
+ 
   if pgrep -af 'cvd|cvfwd|commvault' >> "$DETAILS" 2>&1; then
     record 3 MANUAL 'Local Commvault-related process found; verify client registration and latest successful backup in CommCell'
   else
     record 3 MANUAL 'No recognizable Commvault process; verify agent and backups in CommCell'
   fi
 }
-
+ 
 # 4. Splunk forwarder
 check_splunk() {
   section 'Splunk'
-
+ 
   # [s]plunkd keeps pgrep from matching its own command line.
   if pgrep -af '[s]plunkd' >> "$DETAILS" 2>&1; then
     record 4 PASS 'splunkd process found; verify recent events are searchable in Splunk'
@@ -274,40 +304,43 @@ check_splunk() {
     record 4 FAIL 'splunkd process not found'
   fi
 }
-
+ 
 # 5. SolarWinds DPA (cannot be proven locally)
 check_solarwinds_dpa() {
   section 'SolarWinds DPA'
   record 5 MANUAL 'Verify instance registration, status, and recent metrics in SolarWinds DPA; local server cannot prove this'
 }
-
+ 
 # 6. SSL/TLS
-# Tests the local connection as the current OS user (enterprisedb). That is a
-# Unix-socket connection, which never uses SSL, so it reports ssl=f and cannot
-# confirm encryption.
+# Tested over TCP with sslmode=require as SSL_USER (backup_user); the password
+# is prompted for once at the start of the run.
 check_ssl_tls() {
   section 'SSL/TLS'
-
-  local ssl_setting tls_info run_user
-  run_user=$(id -un)
+ 
+  local ssl_setting tls_info
   ssl_setting=$(query 'SHOW ssl;' || true)
-
+ 
   if [[ "$ssl_setting" != on ]]; then
     record 6 FAIL "PostgreSQL ssl=$ssl_setting"
     return
   fi
-
-  tls_info=$(psql -X -w -p "$PORT" -d edb -v ON_ERROR_STOP=1 -At \
+ 
+  if [[ "$SSL_TEST_READY" != yes ]]; then
+    record 6 REVIEW "SSL is enabled (ssl=on), but encryption was not tested: no terminal was available to prompt for the $SSL_USER password. Run the script interactively from a terminal"
+    return
+  fi
+ 
+  tls_info=$(ssl_psql -At \
     -c 'SELECT ssl,version,cipher FROM pg_stat_ssl WHERE pid=pg_backend_pid();' \
     2>>"$DETAILS" || true)
-
+ 
   if [[ "$tls_info" == t\|* ]]; then
-    record 6 PASS "SSL on; current connection: $tls_info"
+    record 6 PASS "SSL on; TCP connection to $SSL_HOST as $SSL_USER is encrypted: $tls_info"
   else
-    record 6 REVIEW "SSL is enabled (ssl=on), but encryption cannot be confirmed here: the local connection as $run_user is a Unix socket, which never uses SSL, so ssl=f is expected. Recommend testing over TCP with sslmode=require using a regular non-$run_user database account"
+    record 6 REVIEW "SSL is enabled (ssl=on), but the TCP test to $SSL_HOST as $SSL_USER did not confirm encryption (wrong password, or pg_hba.conf does not allow this account over TCP); verify the account and pg_hba.conf"
   fi
 }
-
+ 
 # 7. Guardium (Production/DR only)
 check_guardium() {
   if ! is_prod_dr; then
@@ -315,7 +348,7 @@ check_guardium() {
     record 7 N/A "Not applicable in $ENVIRONMENT; Guardium applies to Production/DR"
     return
   fi
-
+ 
   section 'Guardium (Production/DR)'
   if pgrep -afi 'guardium|guard_tap|guardapi|gim' >> "$DETAILS" 2>&1; then
     record 7 REVIEW 'Guardium-related process found; confirm agent and collector connectivity'
@@ -323,7 +356,7 @@ check_guardium() {
     record 7 FAIL 'No recognizable Guardium process detected on Production/DR server'
   fi
 }
-
+ 
 # 8. EFM and replication (Production/DR only)
 # Also reports pg_is_in_recovery(): t = standby/replica (expected on DR),
 # f = primary (expected on PRD).
@@ -333,50 +366,50 @@ check_efm_replication() {
     record 8 N/A "Not applicable in $ENVIRONMENT; EFM applies to Production/DR"
     return
   fi
-
+ 
   section 'EFM and replication (Production/DR)'
-
+ 
   RECOVERY_NOTE=$(describe_recovery_state "$(query 'SELECT pg_is_in_recovery();' || true)")
   printf '%s\n' "$RECOVERY_NOTE" >> "$DETAILS"
-
+ 
   if ! systemctl is-active --quiet "$EFM_SERVICE"; then
     record 8 FAIL "EFM service is not active on Production/DR server; $RECOVERY_NOTE"
     return
   fi
-
+ 
   if [[ ! -x "$EFM_BIN" ]]; then
     record 8 REVIEW "EFM active but EFM binary path not found; $RECOVERY_NOTE"
     return
   fi
-
+ 
   local cluster_status
   cluster_status=$("$EFM_BIN" cluster-status "$EFM_CLUSTER" 2>&1 || true)
   printf '%s\n' "$cluster_status" >> "$DETAILS"
-
+ 
   if grep -qi 'standby database(s) in sync with primary' <<< "$cluster_status"; then
     record 8 PASS "EFM active; cluster reports standby in sync; $RECOVERY_NOTE"
   else
     record 8 REVIEW "EFM active; inspect cluster-status and replication lag; $RECOVERY_NOTE"
   fi
 }
-
+ 
 # 9. DBPortal registration (cannot be proven from this server)
 check_dbportal_registration() {
   section 'DBPortal registration'
   record 9 MANUAL 'External verification is required'
 }
-
+ 
 # 10. Account profiles
 check_account_profiles() {
   section 'Account profiles'
-
+ 
   if psql -X -w -P pager=off -p "$PORT" -d edb -v ON_ERROR_STOP=1 -c '\du' >/dev/null 2>>"$DETAILS"; then
     record 10 REVIEW 'Role inventory available (see \du in report evidence); compare EDB profile assignments with approved baseline'
   else
     record 10 FAIL 'Cannot retrieve role inventory'
   fi
 }
-
+ 
 run_checks() {
   check_security_hardening
   check_service_and_access
@@ -389,7 +422,7 @@ run_checks() {
   check_dbportal_registration
   check_account_profiles
 }
-
+ 
 # =============================================================================
 # Evidence capture (full command output for each checklist item, read-only)
 # =============================================================================
@@ -399,31 +432,37 @@ collect_evidence() {
   if [[ -n "$HBA" && -r "$HBA" ]]; then evidence_run cat "$HBA"; fi
   evidence_sql 'SHOW password_encryption;'
   evidence_sql 'SELECT line_number,type,database,user_name,address,auth_method,error FROM pg_hba_file_rules ORDER BY line_number;'
-
+ 
   evidence_section '2. POSTGRESQL SERVICE AND DATABASE ACCESS'
   evidence_run systemctl status "$SERVICE" --no-pager -l
   evidence_run psql -X -w -P pager=off -p "$PORT" -d edb -c '\l'
-
+ 
   evidence_section '3. COMMVAULT BACKUPS — EXTERNAL CONFIRMATION REQUIRED'
   evidence_run pgrep -af 'cvd|cvfwd|commvault'
-
+ 
   evidence_section '4. SPLUNK FORWARDER'
   evidence_run pgrep -af '[s]plunkd'
-
+ 
   evidence_section '5. SOLARWINDS DPA — EXTERNAL CONFIRMATION REQUIRED'
-
+ 
   evidence_section '6. SSL/TLS'
   evidence_sql 'SHOW ssl;'
   evidence_sql 'SHOW ssl_cert_file;'
   evidence_sql 'SHOW ssl_key_file;'
-  evidence_sql 'SELECT ssl,version,cipher FROM pg_stat_ssl WHERE pid=pg_backend_pid();'
-  printf 'Meaning: this is the local connection as %s, a Unix socket unless PGHOST is set. A Unix-socket connection never uses SSL, so ssl=f is expected and encryption cannot be confirmed here. Recommend testing over TCP with sslmode=require using a regular non-%s database account.\n' \
-    "$(id -un)" "$(id -un)" | tee -a "$EVIDENCE"
-
+  if [[ "$SSL_TEST_READY" == yes ]]; then
+    printf '\nTCP test connection: sslmode=require, host=%s, account=%s\n' \
+      "$SSL_HOST" "$SSL_USER" | tee -a "$EVIDENCE"
+    evidence_run ssl_psql -c 'SELECT ssl,version,cipher FROM pg_stat_ssl WHERE pid=pg_backend_pid();'
+    printf 'Meaning: ssl=t means this TCP connection is encrypted.\n' | tee -a "$EVIDENCE"
+  else
+    printf '\nSSL connection test not run: no terminal was available to prompt for the %s password.\n' \
+      "$SSL_USER" | tee -a "$EVIDENCE"
+  fi
+ 
   if is_prod_dr; then
     evidence_section '7. GUARDIUM (PRODUCTION/DR)'
     evidence_run pgrep -afi 'guardium|guard_tap|guardapi|gim'
-
+ 
     evidence_section '8. EFM REPLICATION (PRODUCTION/DR)'
     evidence_run systemctl status "$EFM_SERVICE" --no-pager -l
     if [[ -x "$EFM_BIN" ]]; then evidence_run "$EFM_BIN" cluster-status "$EFM_CLUSTER"; fi
@@ -436,22 +475,22 @@ collect_evidence() {
     evidence_section '8. EFM REPLICATION'
     printf 'N/A - EFM is not required in %s\n' "$ENVIRONMENT" | tee -a "$EVIDENCE"
   fi
-
+ 
   evidence_section '9. DBPORTAL REGISTRATION — EXTERNAL VERIFICATION REQUIRED'
   printf 'External verification is required.\n' | tee -a "$EVIDENCE"
-
+ 
   evidence_section '10. ACCOUNT PROFILE STATUS'
   evidence_run psql -X -w -P pager=off -p "$PORT" -d edb -c '\du'
 }
-
+ 
 # =============================================================================
 # HTML report
 # =============================================================================
-
+ 
 # Step 1: results.tsv -> HTML summary table.
 render_html_summary() {
   export HOST PORT ENVIRONMENT RUN_STARTED RUN_FINISHED
-
+ 
   local awk_program
   awk_program=$(cat <<'AWK'
 function esc(x) {
@@ -461,7 +500,7 @@ function esc(x) {
   gsub(/"/, "\\&quot;", x)
   return x
 }
-
+ 
 BEGIN {
   print "<!doctype html><html><head><meta charset=\"UTF-8\"><style>"
   print "body{font-family:Arial,sans-serif;color:#222}"
@@ -470,23 +509,23 @@ BEGIN {
   print "th{background:#16324f;color:white}"
   print ".PASS{color:green}.FAIL{color:#b00}.MANUAL,.REVIEW{color:#9a6700}.NA{color:#777}"
   print "</style></head><body>"
-
+ 
   print "<h2>EDB PostgreSQL Post-Build Validation</h2>"
   print "<p><b>Host:</b> "        esc(ENVIRON["HOST"])        \
         "<br><b>Environment:</b> " esc(ENVIRON["ENVIRONMENT"]) \
         "<br><b>Port:</b> "        esc(ENVIRON["PORT"])        \
         "<br><b>Run started:</b> "  esc(ENVIRON["RUN_STARTED"])  \
         "<br><b>Run finished:</b> " esc(ENVIRON["RUN_FINISHED"]) "</p>"
-
+ 
   print "<table><tr><th>Check</th><th>Status</th><th>Details</th><th>Timestamp</th></tr>"
 }
-
+ 
 NR > 1 {
   status = $2
   # Any unrecognised status is shown as REVIEW. (String match, because a
   # literal "/" would terminate an awk regex constant.)
   if (status !~ "^(PASS|FAIL|REVIEW|MANUAL|N/A)$") status = "REVIEW"
-
+ 
   css_class = (status == "N/A") ? "NA" : status
   print "<tr><td>" esc($1) "</td>" \
         "<td class=\"" css_class "\"><b>" status "</b></td>" \
@@ -494,7 +533,7 @@ NR > 1 {
         "<td>" esc($4) "</td></tr>"
   count[status]++
 }
-
+ 
 END {
   print "</table>"
   printf "<p><b>Summary:</b> PASS %d | FAIL %d | REVIEW %d | MANUAL %d | N/A %d</p>\n", \
@@ -504,23 +543,23 @@ END {
 }
 AWK
 )
-
+ 
   awk -F '\t' "$awk_program" "$REPORT" > "$HTML_REPORT"
 }
-
+ 
 # Step 2: append captured command output to the HTML report.
 append_evidence_to_html() {
   python3 - "$HTML_REPORT" "$EVIDENCE" <<'PYHTML'
 import html
 import sys
 from pathlib import Path
-
+ 
 report_path = Path(sys.argv[1])
 evidence_path = Path(sys.argv[2])
-
+ 
 report_html = report_path.read_text(encoding="utf-8")
 evidence_text = evidence_path.read_text(encoding="utf-8", errors="replace")
-
+ 
 evidence_block = (
     "<h2>Detailed Command Evidence</h2>"
     "<p>Read-only command outputs captured on the server. "
@@ -530,33 +569,33 @@ evidence_block = (
     + html.escape(evidence_text)
     + "</pre>"
 )
-
+ 
 report_path.write_text(
     report_html.replace("</body></html>", evidence_block + "</body></html>"),
     encoding="utf-8",
 )
 PYHTML
 }
-
+ 
 build_html_report() {
   render_html_summary
   append_evidence_to_html
   chmod 600 "$HTML_REPORT"
 }
-
+ 
 # =============================================================================
 # CSV report and email
 # =============================================================================
 has_newline() { [[ "$1" == *$'\n'* || "$1" == *$'\r'* ]]; }
-
+ 
 # results.tsv -> results.csv (RFC 4180 quoting; opens cleanly in Excel).
 build_csv_report() {
   python3 - "$REPORT" "$CSV_REPORT" <<'PYCSV'
 import csv
 import sys
-
+ 
 src, dst = sys.argv[1], sys.argv[2]
-
+ 
 with open(src, newline="", encoding="utf-8", errors="replace") as f_in, \
      open(dst, "w", newline="", encoding="utf-8") as f_out:
     writer = csv.writer(f_out, lineterminator="\r\n")
@@ -565,25 +604,25 @@ with open(src, newline="", encoding="utf-8", errors="replace") as f_in, \
 PYCSV
   chmod 600 "$CSV_REPORT"
 }
-
+ 
 # One-line status counts for the email body.
 status_summary() {
   awk -F '\t' 'NR > 1 { n[$2]++ }
     END { printf "PASS %d | FAIL %d | REVIEW %d | MANUAL %d | N/A %d",
                  n["PASS"]+0, n["FAIL"]+0, n["REVIEW"]+0, n["MANUAL"]+0, n["N/A"]+0 }' "$REPORT"
 }
-
+ 
 # Emit the full RFC 822 message on stdout: short text body + CSV attachment.
 compose_email() {
   local boundary="=_postbuild_$(date +%s)_$$"
   local csv_name="postbuild_validation_${SHORT_HOST}_$(date +%Y%m%d).csv"
-
+ 
   printf 'To: %s\n' "$EMAIL_TO"
   [[ -z "$EMAIL_FROM" ]] || printf 'From: %s\n' "$EMAIL_FROM"
   printf 'Subject: PostgreSQL Post-Build Validation - %s\n' "$HOST"
   printf 'MIME-Version: 1.0\n'
   printf 'Content-Type: multipart/mixed; boundary="%s"\n\n' "$boundary"
-
+ 
   printf -- '--%s\n' "$boundary"
   printf 'Content-Type: text/plain; charset=UTF-8\n\n'
   printf 'EDB PostgreSQL post-build validation results are attached as CSV.\n\n'
@@ -593,42 +632,42 @@ compose_email() {
   printf 'REVIEW and MANUAL items are not passes. Verify Commvault backup success,\n'
   printf 'SolarWinds registration and DBPortal registration separately.\n'
   printf 'Detailed command evidence stays on the server in %s\n\n' "$HTML_REPORT"
-
+ 
   printf -- '--%s\n' "$boundary"
   printf 'Content-Type: text/csv; charset=UTF-8; name="%s"\n' "$csv_name"
   printf 'Content-Transfer-Encoding: base64\n'
   printf 'Content-Disposition: attachment; filename="%s"\n\n' "$csv_name"
   base64 "$CSV_REPORT"
-
+ 
   printf -- '\n--%s--\n' "$boundary"
 }
-
+ 
 send_email() {
   [[ "$SEND_EMAIL" == yes ]] || return 0
-
+ 
   if ! command -v sendmail >/dev/null 2>&1; then
     echo "WARNING: sendmail unavailable; CSV report saved at $CSV_REPORT" >&2
     return
   fi
-
+ 
   if ! command -v base64 >/dev/null 2>&1; then
     echo "WARNING: base64 unavailable; CSV report saved at $CSV_REPORT" >&2
     return
   fi
-
+ 
   # Guard against header injection.
   if has_newline "$EMAIL_TO" || has_newline "$EMAIL_FROM" || has_newline "$HOST"; then
     echo 'ERROR: invalid email header' >&2
     return
   fi
-
+ 
   if compose_email | sendmail -t -oi; then
     echo "CSV email submitted to local mail transport for $EMAIL_TO"
   else
     echo "WARNING: sendmail failed; CSV report saved at $CSV_REPORT" >&2
   fi
 }
-
+ 
 # =============================================================================
 # Main
 # =============================================================================
@@ -636,15 +675,16 @@ main() {
   run_checks
   collect_evidence
   RUN_FINISHED=$(now)
-
+  unset SSL_PW
+ 
   printf '\nOutputs: %s\n' "$OUTDIR"
   printf 'CSV results (emailed): %s\n' "$CSV_REPORT"
   printf 'Full evidence is embedded in: %s\n' "$HTML_REPORT"
   printf 'NOTE: REVIEW and MANUAL are not PASS. Check the evidence in %s\n' "$HTML_REPORT"
-
+ 
   build_html_report
   build_csv_report
   send_email
 }
-
+ 
 main "$@"
